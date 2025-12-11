@@ -1,0 +1,377 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import signal
+from scipy.fft import fft, fftfreq
+import json
+from pathlib import Path
+
+class UWBSyntheticDataGenerator:
+    """
+    Synthetic UWB radar data generator for human vs object classification
+    in indoor industrial environments
+    """
+    
+    def __init__(self, seed=42):
+        np.random.seed(seed)
+        
+        # UWB Radar Parameters (ESP32-UWB typical specs)
+        self.center_freq = 6.5e9  # 6.5 GHz center frequency
+        self.bandwidth = 500e6    # 500 MHz bandwidth
+        self.pulse_duration = 2e-9  # 2 ns pulse width
+        self.prf = 10e6           # 10 MHz pulse repetition frequency
+        self.max_range = 30       # meters
+        self.range_resolution = 0.3  # meters (c / 2*BW)
+        
+        # Sampling parameters
+        self.num_samples = 256    # Range bins
+        self.num_chirps = 128     # Doppler bins (time samples)
+        self.fs = 1e9             # 1 GHz sampling rate
+        
+        # Physical constants
+        self.c = 3e8  # Speed of light
+        
+    def generate_human_signature(self, distance, velocity, breathing_rate=0.3):
+        """
+        Generate UWB signature for a human target with breathing and micro-motions
+        
+        Args:
+            distance: Distance from radar (meters)
+            velocity: Radial velocity (m/s)
+            breathing_rate: Breathing frequency (Hz)
+        """
+        t = np.linspace(0, self.num_chirps / self.prf * 1000, self.num_chirps)
+        range_bins = np.linspace(0, self.max_range, self.num_samples)
+        
+        # Initialize radar data cube
+        radar_data = np.zeros((self.num_chirps, self.num_samples), dtype=complex)
+        
+        # Main reflection from human body
+        range_idx = int(distance / self.max_range * self.num_samples)
+        range_idx = np.clip(range_idx, 0, self.num_samples - 1)
+        
+        # Doppler shift due to velocity
+        doppler_freq = 2 * velocity * self.center_freq / self.c
+        
+        # Breathing modulation (chest movement ~5mm amplitude)
+        breathing_amplitude = 0.005  # 5mm
+        breathing_modulation = breathing_amplitude * np.sin(2 * np.pi * breathing_rate * t / 1000)
+        
+        # Micro-Doppler from limb movements (walking, gestures)
+        if abs(velocity) > 0.1:  # If person is moving
+            micro_motion_freq = np.random.uniform(1.5, 3.5)  # Limb swing frequency
+            micro_motion_amp = np.random.uniform(0.3, 0.8)   # meters
+            micro_motion = micro_motion_amp * np.sin(2 * np.pi * micro_motion_freq * t / 1000)
+        else:
+            micro_motion = breathing_modulation * 10  # Small movements when stationary
+        
+        # Generate signal with micro-motions
+        for i, time in enumerate(t):
+            # Range variation due to breathing and micro-motions
+            instant_distance = distance + breathing_modulation[i] + micro_motion[i] * 0.1
+            instant_range_idx = int(instant_distance / self.max_range * self.num_samples)
+            instant_range_idx = np.clip(instant_range_idx, 0, self.num_samples - 1)
+            
+            # Signal amplitude with random variations
+            amplitude = np.random.uniform(0.7, 1.0) * (1 / max(distance, 0.5))
+            
+            # Phase due to Doppler
+            phase = 2 * np.pi * doppler_freq * time / 1000
+            
+            # Spread signal across multiple range bins (human body extent)
+            for offset in range(-2, 3):
+                idx = instant_range_idx + offset
+                if 0 <= idx < self.num_samples:
+                    spread_amp = amplitude * np.exp(-offset**2 / 2)
+                    radar_data[i, idx] += spread_amp * np.exp(1j * phase)
+        
+        # Add noise
+        noise_level = 0.05
+        noise = noise_level * (np.random.randn(*radar_data.shape) + 
+                              1j * np.random.randn(*radar_data.shape))
+        radar_data += noise
+        
+        return radar_data
+    
+    def generate_object_signature(self, distance, obj_type='static'):
+        """
+        Generate UWB signature for static/dynamic objects
+        
+        Args:
+            distance: Distance from radar (meters)
+            obj_type: 'static', 'vibrating', or 'rotating'
+        """
+        t = np.linspace(0, self.num_chirps / self.prf * 1000, self.num_chirps)
+        radar_data = np.zeros((self.num_chirps, self.num_samples), dtype=complex)
+        
+        range_idx = int(distance / self.max_range * self.num_samples)
+        range_idx = np.clip(range_idx, 0, self.num_samples - 1)
+        
+        if obj_type == 'static':
+            # Static object (machinery, walls, furniture)
+            amplitude = np.random.uniform(0.5, 1.2) * (1 / max(distance, 0.5))
+            
+            for i in range(self.num_chirps):
+                # Very slight phase noise but mostly static
+                phase_noise = np.random.randn() * 0.01
+                radar_data[i, range_idx] = amplitude * np.exp(1j * phase_noise)
+                
+                # Slight spread due to object size
+                for offset in [-1, 1]:
+                    idx = range_idx + offset
+                    if 0 <= idx < self.num_samples:
+                        radar_data[i, idx] = 0.3 * amplitude * np.exp(1j * phase_noise)
+        
+        elif obj_type == 'vibrating':
+            # Vibrating machinery
+            vib_freq = np.random.uniform(10, 50)  # 10-50 Hz vibration
+            vib_amplitude = 0.001  # 1mm vibration amplitude
+            
+            amplitude = np.random.uniform(0.8, 1.5) * (1 / max(distance, 0.5))
+            
+            for i, time in enumerate(t):
+                vibration = vib_amplitude * np.sin(2 * np.pi * vib_freq * time / 1000)
+                instant_distance = distance + vibration
+                instant_range_idx = int(instant_distance / self.max_range * self.num_samples)
+                instant_range_idx = np.clip(instant_range_idx, 0, self.num_samples - 1)
+                
+                radar_data[i, instant_range_idx] = amplitude * np.exp(1j * 2 * np.pi * time)
+        
+        elif obj_type == 'rotating':
+            # Rotating machinery (fans, motors)
+            rotation_freq = np.random.uniform(5, 20)  # 5-20 Hz rotation
+            blade_velocity = np.random.uniform(2, 10)  # m/s blade tip velocity
+            
+            doppler_freq = 2 * blade_velocity * self.center_freq / self.c
+            amplitude = np.random.uniform(0.6, 1.0) * (1 / max(distance, 0.5))
+            
+            for i, time in enumerate(t):
+                phase = 2 * np.pi * doppler_freq * np.sin(2 * np.pi * rotation_freq * time / 1000)
+                radar_data[i, range_idx] = amplitude * np.exp(1j * phase)
+        
+        # Add noise
+        noise_level = 0.03
+        noise = noise_level * (np.random.randn(*radar_data.shape) + 
+                              1j * np.random.randn(*radar_data.shape))
+        radar_data += noise
+        
+        return radar_data
+    
+    def extract_features(self, radar_data):
+        """
+        Extract features from radar data for ML classification
+        """
+        features = {}
+        
+        # 1. Range profile (average over time)
+        range_profile = np.mean(np.abs(radar_data), axis=0)
+        features['range_peak'] = np.argmax(range_profile) * self.max_range / self.num_samples
+        features['range_energy'] = np.sum(range_profile**2)
+        features['range_spread'] = np.std(range_profile)
+        
+        # 2. Doppler spectrum (FFT across slow time)
+        doppler_spectrum = np.abs(fft(radar_data, axis=0))
+        doppler_profile = np.mean(doppler_spectrum, axis=1)
+        features['doppler_peak'] = np.argmax(doppler_profile)
+        features['doppler_spread'] = np.std(doppler_profile)
+        features['doppler_energy'] = np.sum(doppler_profile**2)
+        
+        # 3. Micro-Doppler features
+        # High frequency components indicate micro-motions
+        high_freq_threshold = self.num_chirps // 4
+        features['micro_doppler_energy'] = np.sum(doppler_profile[high_freq_threshold:])
+        
+        # 4. Time-domain statistics
+        amplitude_time = np.max(np.abs(radar_data), axis=1)
+        features['amplitude_mean'] = np.mean(amplitude_time)
+        features['amplitude_std'] = np.std(amplitude_time)
+        features['amplitude_variance'] = np.var(amplitude_time)
+        
+        # 5. Breathing/periodic motion detection
+        # Autocorrelation to detect periodicity
+        autocorr = np.correlate(amplitude_time, amplitude_time, mode='same')
+        autocorr = autocorr[len(autocorr)//2:]
+        peaks, _ = signal.find_peaks(autocorr, height=np.max(autocorr)*0.3)
+        features['periodicity_strength'] = len(peaks)
+        
+        # 6. Spectral entropy (measure of signal complexity)
+        power_spectrum = np.abs(doppler_profile)**2
+        power_spectrum = power_spectrum / np.sum(power_spectrum)
+        features['spectral_entropy'] = -np.sum(power_spectrum * np.log2(power_spectrum + 1e-10))
+        
+        # 7. Range-Doppler features
+        rd_map = np.abs(doppler_spectrum)
+        features['rd_peak_value'] = np.max(rd_map)
+        features['rd_energy'] = np.sum(rd_map**2)
+        
+        # 8. Signal complexity metrics
+        features['zero_crossings'] = np.sum(np.diff(np.sign(np.real(radar_data[:, range_profile.argmax()]))) != 0)
+        
+        return features
+    
+    def generate_dataset(self, num_samples_per_class=500, save_path='uwb_dataset'):
+        """
+        Generate complete synthetic dataset
+        """
+        dataset = []
+        save_path = Path(save_path)
+        save_path.mkdir(exist_ok=True)
+        
+        print("Generating Human samples...")
+        for i in range(num_samples_per_class):
+            # Varied human scenarios
+            distance = np.random.uniform(1, 25)  # 1-25 meters
+            velocity = np.random.uniform(-2, 2)  # -2 to 2 m/s
+            breathing_rate = np.random.uniform(0.2, 0.4)  # 0.2-0.4 Hz
+            
+            radar_data = self.generate_human_signature(distance, velocity, breathing_rate)
+            features = self.extract_features(radar_data)
+            features['label'] = 1  # Human
+            features['distance'] = distance
+            features['velocity'] = velocity
+            features['sample_id'] = f'human_{i}'
+            
+            dataset.append(features)
+            
+            if i % 100 == 0:
+                print(f"  Generated {i}/{num_samples_per_class} human samples")
+        
+        print("\nGenerating Object samples...")
+        for i in range(num_samples_per_class):
+            # Varied object scenarios
+            distance = np.random.uniform(1, 25)
+            obj_type = np.random.choice(['static', 'vibrating', 'rotating'], 
+                                       p=[0.6, 0.25, 0.15])
+            
+            radar_data = self.generate_object_signature(distance, obj_type)
+            features = self.extract_features(radar_data)
+            features['label'] = 0  # Object
+            features['distance'] = distance
+            features['velocity'] = 0
+            features['object_type'] = obj_type
+            features['sample_id'] = f'object_{i}'
+            
+            dataset.append(features)
+            
+            if i % 100 == 0:
+                print(f"  Generated {i}/{num_samples_per_class} object samples")
+        
+        # Convert to DataFrame
+        df = pd.DataFrame(dataset)
+        
+        # Save dataset
+        csv_path = save_path / 'uwb_dataset.csv'
+        df.to_csv(csv_path, index=False)
+        print(f"\nDataset saved to {csv_path}")
+        
+        # Save metadata
+        metadata = {
+            'num_samples': len(df),
+            'num_humans': num_samples_per_class,
+            'num_objects': num_samples_per_class,
+            'features': list(df.columns),
+            'radar_params': {
+                'center_freq': self.center_freq,
+                'bandwidth': self.bandwidth,
+                'max_range': self.max_range,
+                'range_resolution': self.range_resolution
+            }
+        }
+        
+        metadata_path = save_path / 'metadata.json'
+        with open(metadata_path, 'w') as f:
+            json.dump(metadata, f, indent=2)
+        print(f"Metadata saved to {metadata_path}")
+        
+        return df
+    
+    def visualize_sample(self, radar_data, title="UWB Radar Data"):
+        """
+        Visualize radar data
+        """
+        fig, axes = plt.subplots(2, 2, figsize=(12, 10))
+        
+        # Range-Time Intensity
+        im1 = axes[0, 0].imshow(np.abs(radar_data).T, aspect='auto', cmap='jet')
+        axes[0, 0].set_xlabel('Chirp Index (Time)')
+        axes[0, 0].set_ylabel('Range Bin')
+        axes[0, 0].set_title('Range-Time Intensity')
+        plt.colorbar(im1, ax=axes[0, 0])
+        
+        # Range Profile
+        range_profile = np.mean(np.abs(radar_data), axis=0)
+        axes[0, 1].plot(range_profile)
+        axes[0, 1].set_xlabel('Range Bin')
+        axes[0, 1].set_ylabel('Amplitude')
+        axes[0, 1].set_title('Range Profile')
+        axes[0, 1].grid(True)
+        
+        # Doppler Spectrum
+        doppler_spectrum = np.abs(fft(radar_data, axis=0))
+        doppler_profile = np.mean(doppler_spectrum, axis=1)
+        axes[1, 0].plot(doppler_profile)
+        axes[1, 0].set_xlabel('Doppler Bin')
+        axes[1, 0].set_ylabel('Amplitude')
+        axes[1, 0].set_title('Doppler Spectrum')
+        axes[1, 0].grid(True)
+        
+        # Range-Doppler Map
+        rd_map = np.abs(doppler_spectrum)
+        im2 = axes[1, 1].imshow(rd_map, aspect='auto', cmap='jet')
+        axes[1, 1].set_xlabel('Range Bin')
+        axes[1, 1].set_ylabel('Doppler Bin')
+        axes[1, 1].set_title('Range-Doppler Map')
+        plt.colorbar(im2, ax=axes[1, 1])
+        
+        plt.suptitle(title, fontsize=14, fontweight='bold')
+        plt.tight_layout()
+        plt.savefig(f'{title.replace(" ", "_")}.png', dpi=150)
+        plt.close()  # Close the figure instead of showing it
+
+
+# Example usage
+if __name__ == "__main__":
+    # Initialize generator
+    generator = UWBSyntheticDataGenerator(seed=42)
+    
+    # Generate dataset
+    print("="*60)
+    print("UWB Human vs Object Detection - Synthetic Dataset Generator")
+    print("="*60)
+    df = generator.generate_dataset(num_samples_per_class=500)
+    
+    # Display statistics
+    print("\n" + "="*60)
+    print("Dataset Statistics:")
+    print("="*60)
+    print(f"Total samples: {len(df)}")
+    print(f"Human samples: {len(df[df['label']==1])}")
+    print(f"Object samples: {len(df[df['label']==0])}")
+    print(f"\nFeatures extracted: {len(df.columns) - 4}")  # Excluding label, distance, velocity, sample_id
+    print(f"\nFeature names:\n{[col for col in df.columns if col not in ['label', 'distance', 'velocity', 'sample_id', 'object_type']]}")
+    
+    # Visualize sample data
+    print("\nGenerating visualization samples...")
+    
+    # Human example
+    human_radar = generator.generate_human_signature(distance=5, velocity=1.0, breathing_rate=0.3)
+    generator.visualize_sample(human_radar, "Human Target (Walking, 5m)")
+    
+    # Static object example
+    static_radar = generator.generate_object_signature(distance=5, obj_type='static')
+    generator.visualize_sample(static_radar, "Static Object (5m)")
+    
+    print("\nDataset generation complete!")
+    print(f"Dataset saved in 'uwb_dataset/' directory")
+    
+    # Download files (for Google Colab)
+    try:
+        from google.colab import files
+        print("\n" + "="*60)
+        print("Downloading files to your computer...")
+        print("="*60)
+        files.download('uwb_dataset/uwb_dataset.csv')
+        files.download('uwb_dataset/metadata.json')
+        print("Download complete!")
+    except:
+        print("\nNot running in Google Colab - files saved locally")
